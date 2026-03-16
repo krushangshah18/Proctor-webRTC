@@ -37,7 +37,7 @@ import numpy as np
 import cv2
 
 # ── Component imports (from ai-proctor-vision-poc, to be moved into project) ──
-from detectors import HeadPoseDetector, LipDetector, merge_by_class
+from detectors import FaceMeshProvider, HeadPoseDetector, LipDetector, merge_by_class
 from core.alert_engine import AlertEngine
 from core.head_tracker import HeadTracker
 from core.liveness import LivenessDetector
@@ -176,8 +176,11 @@ class ProctorSession:
         self._alert_manager.on_warn  = self._on_warn_notice
 
         # ── Detectors (per-session, no shared state) ──────────────────────────
-        self.head_detector = HeadPoseDetector(debug=True)
-        self.lip_detector  = LipDetector()
+        # One shared FaceMesh runs once per frame; both detectors reuse its landmarks.
+        # This halves MediaPipe inference time and saves ~150 MB RAM per session.
+        self._face_mesh    = FaceMeshProvider()
+        self.head_detector = HeadPoseDetector(debug=True, own_mesh=False)
+        self.lip_detector  = LipDetector(own_mesh=False)
 
         # ── State machines ────────────────────────────────────────────────────
         # Calculate vote ratios dynamically from config's hardcoded frame counts
@@ -265,13 +268,14 @@ class ProctorSession:
 
     def run_mediapipe(self, frame: np.ndarray) -> tuple:
         """
-        Run HeadPoseDetector + LipDetector on one frame.
+        Run FaceMesh once, then HeadPoseDetector + LipDetector from shared landmarks.
         Called from ThreadPoolExecutor so it runs in parallel across sessions.
         Returns (head_result, lip_result).
         """
         ts = time.monotonic() - self.session_clock
-        head_result = self.head_detector.detect(frame, draw=False)
-        lip_result  = self.lip_detector.process(frame, ts, draw=False)
+        landmarks   = self._face_mesh.process(frame)          # one FaceMesh call
+        head_result = self.head_detector.detect(frame, draw=False, landmarks=landmarks)
+        lip_result  = self.lip_detector.process(frame, ts, draw=False, landmarks=landmarks)
         return head_result, lip_result
 
     # ── Main update (called sequentially after MediaPipe results are ready) ───
@@ -312,7 +316,11 @@ class ProctorSession:
         self._last_tick_mono = now_mono
 
         # ── Frame quality guard ───────────────────────────────────────────────
-        if frame.mean() < 5 or frame.std() < 8:
+        # Subsample 1-in-4 pixels (every 4th row, every 4th column) — 1/16th of
+        # the array but fully representative for detecting black/near-black frames.
+        # Avoids two full 921 K-element scans (mean + std) on every tick.
+        _sample = frame[::4, ::4]
+        if _sample.mean() < 5 or _sample.std() < 8:
             return
 
         # ── Feed proof frame buffer ───────────────────────────────────────────
@@ -380,9 +388,8 @@ class ProctorSession:
             if not enabled:
                 continue
             threshold = cfg["GAZE_THRESHOLD"] if key == "looking_side" else None
-            triggered = self.head_tracker.process(frame, key, cond, threshold=threshold)
-            dur = self._get_duration(key) if triggered else 0.0
-            rev = self.risk.process_event(key, triggered, confidence=1.0, duration=dur)
+            triggered, dur = self.head_tracker.process(frame, key, cond, threshold=threshold)
+            rev = self.risk.process_event(key, triggered, confidence=1.0, duration=dur, now=now)
             self._handle_event(rev, frame, now)
 
         # ── Object stability: fps-aware tracker → risk → alert ────────────────
@@ -396,21 +403,21 @@ class ProctorSession:
             if not enabled:
                 continue
             stable = self.obj_tracker.update(key, present, fps=self._tick_fps)
-            rev    = self.risk.process_event(key, stable, confidence=conf)
+            rev    = self.risk.process_event(key, stable, confidence=conf, now=now)
             self._handle_event(rev, frame, now)
 
         # ── Multiple people ───────────────────────────────────────────────────
         if cfg["DETECT_MULTIPLE_PEOPLE"]:
-            rev = self.risk.process_event("multiple_people", people_count > 1)
+            rev = self.risk.process_event("multiple_people", people_count > 1, now=now)
             self._handle_event(rev, frame, now)
 
         # ── No person ─────────────────────────────────────────────────────────
-        rev = self.risk.process_event("no_person", no_person_cond)
+        rev = self.risk.process_event("no_person", no_person_cond, now=now)
         self._handle_event(rev, frame, now)
 
         # ── Speaker audio ─────────────────────────────────────────────────────
         if cfg["DETECT_SPEAKER_AUDIO"]:
-            rev = self.risk.process_event("speaker_audio", speaker_flagged)
+            rev = self.risk.process_event("speaker_audio", speaker_flagged, now=now)
             self._handle_event(rev, frame, now)
 
         # ── Debug overlay ─────────────────────────────────────────────────────
@@ -450,9 +457,12 @@ class ProctorSession:
         x1 = w - panel_w - 10;  y1 = 10
         x2 = w - 10;             y2 = y1 + panel_h
 
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (x1, y1), (x2, y2), (30, 30, 30), -1)
-        cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
+        # ROI-based blend: copy only the panel region (~220×92 px) instead of
+        # the full frame (~640×480 px) — ~15× less memory and arithmetic.
+        roi     = frame[y1:y2, x1:x2]
+        panel   = roi.copy()
+        panel[:] = (30, 30, 30)
+        cv2.addWeighted(panel, 0.55, roi, 0.45, 0, roi)
 
         cv2.putText(frame, f"Risk: {score:.0f}  (F:{info['fixed']:.0f} D:{info['decaying']:.0f})",
                     (x1 + 6, y1 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1)
@@ -493,9 +503,12 @@ class ProctorSession:
         h, w = frame.shape[:2]
         banner_h = 70
         y1 = h - banner_h
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (0, y1), (w, h), (0, 120, 255), -1)
-        cv2.addWeighted(overlay, 0.82, frame, 0.18, 0, frame)
+        # ROI-based blend: copy only the banner strip (~640×70 px) instead of
+        # the full frame.
+        roi     = frame[y1:h, 0:w]
+        banner  = roi.copy()
+        banner[:] = (0, 120, 255)
+        cv2.addWeighted(banner, 0.82, roi, 0.18, 0, roi)
         msg = "MOVE CLOSER TO CAMERA"
         sz  = cv2.getTextSize(msg, cv2.FONT_HERSHEY_SIMPLEX, 0.95, 3)[0]
         cv2.putText(frame, msg, ((w - sz[0]) // 2, y1 + 30),
@@ -562,6 +575,7 @@ class ProctorSession:
         Stop audio, flush proof, write session report.
         Called by the coordinator when the candidate disconnects.
         """
+        self._face_mesh.close()
         self.lip_detector.close()
 
         if self.audio_monitor:
@@ -574,11 +588,6 @@ class ProctorSession:
             self._save_report()
 
     # ── Internal helpers ──────────────────────────────────────────────────────
-
-    def _get_duration(self, key: str) -> float:
-        st    = self._states.get(key, {})
-        start = st.get("start_time")
-        return (time.time() - start) if start is not None else 0.0
 
     def _on_api_alert(self, message: str) -> None:
         elapsed = time.time() - self.session_start

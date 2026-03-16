@@ -49,6 +49,8 @@ class ObjectTemporalTracker:
 
         # key → deque of (timestamp: float, present: bool)
         self._windows: dict[str, deque] = {}
+        # key → number of True entries currently in the window (O(1) lookup)
+        self._vote_counts: dict[str, int] = {}
 
     def update(self, key: str, present: bool, fps: float = 15.0) -> bool:
         """
@@ -63,18 +65,26 @@ class ObjectTemporalTracker:
         now = time.time()
 
         if key not in self._windows:
-            self._windows[key] = deque()
+            self._windows[key]     = deque()
+            self._vote_counts[key] = 0
 
         win = self._windows[key]
-        win.append((now, present))
 
-        # Evict observations older than the time window
+        # Append new observation and update running vote count in O(1)
+        win.append((now, present))
+        if present:
+            self._vote_counts[key] += 1
+
+        # Evict observations older than the time window, decrementing count for
+        # any True entries that are dropped — still O(k) where k = expired items,
+        # but amortised O(1) per call since each entry is added and removed once.
         cutoff = now - self.window_s
         while win and win[0][0] < cutoff:
-            win.popleft()
+            _, was_present = win.popleft()
+            if was_present:
+                self._vote_counts[key] -= 1
 
-        # Count how many observations in the window showed the object present
-        votes = sum(1 for _, p in win if p)
+        votes = self._vote_counts[key]
 
         # Dynamic min_votes: scale from fps so 60% presence at 30fps
         # requires the same confidence as 60% presence at 5fps
@@ -87,13 +97,15 @@ class ObjectTemporalTracker:
         """Clear history for one key or all keys."""
         if key is None:
             self._windows.clear()
+            self._vote_counts.clear()
         else:
             self._windows.pop(key, None)
+            self._vote_counts.pop(key, None)
 
     def debug_state(self, key: str, fps: float = 15.0) -> dict:
         """Return internal state for a key — useful for logging/testing."""
         win       = self._windows.get(key, deque())
-        votes     = sum(1 for _, p in win if p)
+        votes     = self._vote_counts.get(key, 0)
         ratio     = self._ratios.get(key, self._ratios["default"])
         min_votes = max(self._min_votes_floor, int(fps * self.window_s * ratio))
         return {

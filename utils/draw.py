@@ -19,7 +19,6 @@ def draw_alerts(frame, warnings: list[str], alerts: list[str]) -> None:
     warnings — amber pill badge + amber text on translucent dark background
     alerts   — red pill badge + bright red text on translucent dark background
     """
-    import numpy as np
     font     = cv2.FONT_HERSHEY_SIMPLEX
     scale    = 0.48
     thick    = 1

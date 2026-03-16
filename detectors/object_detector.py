@@ -98,6 +98,11 @@ class ObjectDetector:
             "earbud"    : audio_conf,
         }
 
+        # ONNX models exported with a fixed batch-size=1 don't accept a list
+        # of frames. Detect this once at init so detect_batch() can fall back
+        # to sequential single-frame calls instead of crashing at runtime.
+        self._supports_batch: bool = not str(model_path).lower().endswith(".onnx")
+
     # ── Shared result parser ──────────────────────────────────────────────────
 
     def _parse_result(self, r) -> list[dict]:
@@ -134,28 +139,29 @@ class ObjectDetector:
         # results is a list with one Results object for a single frame
         return self._parse_result(results[0])
 
-    # ── Batch inference (new) ─────────────────────────────────────────────────
+    # ── Batch inference ───────────────────────────────────────────────────────
 
     def detect_batch(self, frames: list[np.ndarray]) -> list[list[dict]]:
         """
-        Run a single YOLO forward pass over N frames.
+        Run YOLO over N frames.
 
-        Ultralytics accepts a Python list of numpy arrays as input and returns
-        one Results object per frame. Latency is approximately the same as a
-        single-frame call — the batch overhead is small.
+        For .pt models: single forward pass (batch dimension > 1 supported).
+        For .onnx models exported with fixed batch=1: falls back to N
+        sequential detect() calls — same correctness, slightly higher latency.
 
         Args:
             frames: List of BGR numpy arrays, one per active candidate.
-                    Empty frames (None) should be filtered out by the caller.
 
         Returns:
             List of detection lists, same length and order as `frames`.
-            Each inner list is the same format as detect() output.
         """
         if not frames:
             return []
 
-        all_results = self.model(frames, verbose=False)
-
-        # all_results is a list of N Results objects, index-aligned with frames
-        return [self._parse_result(r) for r in all_results]
+        if self._supports_batch:
+            # One GPU/CPU forward pass for all N frames
+            all_results = self.model(frames, verbose=False)
+            return [self._parse_result(r) for r in all_results]
+        else:
+            # ONNX fixed-batch fallback: call detect() for each frame
+            return [self.detect(f) for f in frames]

@@ -44,44 +44,76 @@ class LipState:
 
 
 class LipDetector:
-    def __init__(self) -> None:
-        self._mesh = mp.solutions.face_mesh.FaceMesh(
-            static_image_mode=False,
-            max_num_faces=1,
-            refine_landmarks=True,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
-        )
+    def __init__(self, own_mesh: bool = True) -> None:
+        """
+        Args:
+            own_mesh: If True (default), create an internal FaceMesh instance.
+                      Set False when using a shared FaceMeshProvider — the
+                      provider's landmarks are passed via process(..., landmarks=).
+        """
+        if own_mesh:
+            self._mesh = mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=False,
+                max_num_faces=1,
+                refine_landmarks=True,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+        else:
+            self._mesh = None
         self._mar_history: deque[float] = deque(maxlen=LIP_HISTORY)
         self._yawn_start: float | None = None
         self._last_landmarks = None
 
-    def process(self, frame: np.ndarray, timestamp: float, draw: bool = True) -> LipState:
+    def process(
+        self,
+        frame: np.ndarray,
+        timestamp: float,
+        draw: bool = True,
+        landmarks=None,
+    ) -> LipState:
+        """
+        Args:
+            frame:     BGR numpy frame.
+            timestamp: Monotonic session clock value (for yawn duration tracking).
+            draw:      Whether to draw the lip overlay onto frame.
+            landmarks: Pre-computed landmark list from FaceMeshProvider.
+                       When provided, the internal FaceMesh call is skipped.
+                       Pass None to use the internal FaceMesh (own_mesh=True mode).
+        """
         h, w = frame.shape[:2]
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        try:
-            results = self._mesh.process(rgb)
-        except Exception as e:
-            logger.warning("LipDetector: MediaPipe inference error: %s", e)
-            if draw:
-                _f, _s, _t = cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1
-                _txt = f"lips: error {str(e)[:20]}"
-                (tw, th), _ = cv2.getTextSize(_txt, _f, _s, _t)
-                cv2.rectangle(frame, (17, 397 - th), (17 + tw + 6, 402), (20, 20, 20), -1)
-                cv2.putText(frame, _txt, (20, 400), _f, _s, (0, 0, 255), _t, cv2.LINE_AA)
-            return LipState(face_detected=False)
 
-        if not results.multi_face_landmarks:
-            self._last_landmarks = None
-            if draw:
-                _f, _s, _t = cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1
-                _txt = "lips: no face"
-                (tw, th), _ = cv2.getTextSize(_txt, _f, _s, _t)
-                cv2.rectangle(frame, (17, 397 - th), (17 + tw + 6, 402), (20, 20, 20), -1)
-                cv2.putText(frame, _txt, (20, 400), _f, _s, (80, 80, 180), _t, cv2.LINE_AA)
-            return LipState(face_detected=False)
+        if landmarks is None:
+            # Standalone path — use own FaceMesh instance
+            if self._mesh is None:
+                # own_mesh=False but no landmarks supplied → treat as no face
+                return LipState(face_detected=False)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            try:
+                results = self._mesh.process(rgb)
+            except Exception as e:
+                logger.warning("LipDetector: MediaPipe inference error: %s", e)
+                if draw:
+                    _f, _s, _t = cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1
+                    _txt = f"lips: error {str(e)[:20]}"
+                    (tw, th), _ = cv2.getTextSize(_txt, _f, _s, _t)
+                    cv2.rectangle(frame, (17, 397 - th), (17 + tw + 6, 402), (20, 20, 20), -1)
+                    cv2.putText(frame, _txt, (20, 400), _f, _s, (0, 0, 255), _t, cv2.LINE_AA)
+                return LipState(face_detected=False)
 
-        landmarks = results.multi_face_landmarks[0].landmark
+            if not results.multi_face_landmarks:
+                self._last_landmarks = None
+                if draw:
+                    _f, _s, _t = cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1
+                    _txt = "lips: no face"
+                    (tw, th), _ = cv2.getTextSize(_txt, _f, _s, _t)
+                    cv2.rectangle(frame, (17, 397 - th), (17 + tw + 6, 402), (20, 20, 20), -1)
+                    cv2.putText(frame, _txt, (20, 400), _f, _s, (80, 80, 180), _t, cv2.LINE_AA)
+                return LipState(face_detected=False)
+
+            landmarks = results.multi_face_landmarks[0].landmark
+
+        # landmarks is now the raw landmark list (either from provider or own mesh)
         self._last_landmarks = landmarks
 
         def px(idx: int) -> np.ndarray:
@@ -113,7 +145,8 @@ class LipDetector:
         return state
 
     def close(self) -> None:
-        self._mesh.close()
+        if self._mesh is not None:
+            self._mesh.close()
 
     def _draw_overlay(self, frame: np.ndarray, state: LipState) -> None:
         if self._last_landmarks is None:

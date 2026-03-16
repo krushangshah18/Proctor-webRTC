@@ -29,8 +29,20 @@ class HeadTracker:
         self.threshold = threshold
         self.DEBUG     = debug
 
-    def process(self, frame, key: str, condition: bool, threshold: float | None = None) -> bool:
+    def process(
+        self, frame, key: str, condition: bool, threshold: float | None = None
+    ) -> tuple[bool, float]:
+        """
+        Returns:
+            (triggered, duration)
+            triggered — True once the condition has been active for >= threshold s
+            duration  — seconds the condition has been continuously active (0.0 if not)
+
+        Returning duration avoids a second time.time() call in the caller to
+        compute the same value from the same start_time.
+        """
         triggered         = False
+        duration          = 0.0
         now               = time.time()
         this_state        = self.states[key]
         active_threshold  = threshold if threshold is not None else self.threshold
@@ -42,19 +54,18 @@ class HeadTracker:
             duration = now - this_state["start_time"]
 
             if duration >= active_threshold:
-                triggered              = True
-                this_state["active"]   = True   # BUG-FIX: was never set True
+                triggered            = True
+                this_state["active"] = True
         else:
             this_state["start_time"] = None
             this_state["active"]     = False
 
         if self.DEBUG and this_state["start_time"]:
-            elapsed = now - this_state["start_time"]
-            label   = key.replace("_", " ").title()
-            y       = _TIMER_Y.get(key, _TIMER_Y_DEFAULT_START)
+            label = key.replace("_", " ").title()
+            y     = _TIMER_Y.get(key, _TIMER_Y_DEFAULT_START)
             cv2.putText(
                 frame,
-                f"{label}: {elapsed:.1f}s",
+                f"{label}: {duration:.1f}s",
                 (20, y),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
@@ -62,4 +73,4 @@ class HeadTracker:
                 2,
             )
 
-        return triggered
+        return triggered, duration

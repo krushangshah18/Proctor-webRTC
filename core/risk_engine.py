@@ -141,7 +141,8 @@ class RiskEngine:
 
     def process_event(self, key: str, active: bool,
                       confidence: float = 1.0,
-                      duration: float = 0.0) -> RiskEvent:
+                      duration: float = 0.0,
+                      now: float = 0.0) -> RiskEvent:
         """
         Call once per frame per detection key.
 
@@ -150,6 +151,9 @@ class RiskEngine:
         confidence — detection confidence (YOLO: from model; head/gaze: 1.0)
         duration   — how long this active period has been running (from HeadTracker
                      or internal timer if 0 is passed for object events)
+        now        — current wall time (time.time()); pass the tick's already-computed
+                     value to avoid a redundant syscall for each of the 12+ events
+                     processed per tick. Defaults to 0.0 which triggers an internal call.
 
         Returns a RiskEvent the AlertEngine uses to decide warn vs API-alert.
         """
@@ -157,7 +161,8 @@ class RiskEngine:
             return RiskEvent(key=key, terminated=True,
                              termination_reason=self._termination_reason)
 
-        now  = time.time()
+        if now <= 0.0:
+            now = time.time()
         prev = self._prev_active.get(key, False)
         self._prev_active[key] = active
 

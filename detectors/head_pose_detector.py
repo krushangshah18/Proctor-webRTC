@@ -12,14 +12,24 @@ from config import (
 
 
 class HeadPoseDetector:
-    def __init__(self, debug=False):
-        self.face_mesh = mp.solutions.face_mesh.FaceMesh( #Creates the actual face detector.
-            static_image_mode = False, #False = video mode. Enables tracking across frames.
-            max_num_faces=1, #Detect only one face
-            refine_landmarks=True, # Enables high-precision landmarks
-            min_detection_confidence=0.5, #Minimum confidence to detect face
-            min_tracking_confidence=0.5 #Confidence needed to track face between frames : Avoids flickering
-        ) 
+    def __init__(self, debug=False, own_mesh: bool = True):
+        """
+        Args:
+            debug:    Enable draw_debug overlays.
+            own_mesh: If True (default), create an internal FaceMesh instance.
+                      Set False when using a shared FaceMeshProvider — the
+                      provider's landmarks are passed via detect(..., landmarks=).
+        """
+        if own_mesh:
+            self.face_mesh = mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=False,
+                max_num_faces=1,
+                refine_landmarks=True,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+        else:
+            self.face_mesh = None
         self.DEBUG = debug
 
         #IDs of specific face points
@@ -174,32 +184,32 @@ class HeadPoseDetector:
             _tag(f"Blnk {self.total_blinks}", tag_x, tag_y + 18, (160, 160, 255))
 
     def detect(self, frame, draw=True,
-               show_gaze=True, show_pose=True, show_liveness=True):
+               show_gaze=True, show_pose=True, show_liveness=True,
+               landmarks=None):
         """
-        draw        — master draw gate (DEBUG flag)
-        show_gaze   — iris dots + eye corner points  (DEBUG_MEDIAPIPE)
-        show_pose   — nose dot + H/V lines + yaw/pitch/gaze text  (DEBUG_MEDIAPIPE,
-                       only if DETECT_LOOKING_AWAY / DETECT_LOOKING_SIDE enabled)
-        show_liveness — EAR + blink count text  (DEBUG_MEDIAPIPE + DETECT_FAKE_PRESENCE)
+        Args:
+            draw          — master draw gate (DEBUG flag)
+            show_gaze     — iris dots + eye corner points
+            show_pose     — nose dot + H/V lines + yaw/pitch/gaze text
+            show_liveness — EAR + blink count text
+            landmarks     — pre-computed landmark list from FaceMeshProvider.
+                            When provided, the internal FaceMesh call is skipped.
+                            Pass None to use the internal FaceMesh (own_mesh=True mode).
         """
         h, w = frame.shape[:2]
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB) #OpenCV uses BGR -> MediaPipe needs RGB
-        
-        #Run the model
-        results = self.face_mesh.process(rgb) #finds face, computes 468 landmarks, stores them in results
         self._last_landmarks = None  # reset each frame
 
-        #no face detected
-        if not results.multi_face_landmarks:
-            self.blink_counter = 0
-            return (False, False, False, False, False, False, 0.0, 0.0, 0.0, 0, False, 0)
-        
-        """
-        multi_face_landmarks → list of faces
-        [0] → first face
-        .landmark → list of 468 points and Each point has : .x , .y , .z   (normalized 0-1)
-        """
-        landmarks = results.multi_face_landmarks[0].landmark
+        if landmarks is None:
+            # Standalone path — use own FaceMesh instance
+            if self.face_mesh is None:
+                # own_mesh=False but no landmarks supplied → treat as no face
+                return (False, False, False, False, False, False, 0.0, 0.0, 0.0, 0, False, 0)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results = self.face_mesh.process(rgb)
+            if not results.multi_face_landmarks:
+                self.blink_counter = 0
+                return (False, False, False, False, False, False, 0.0, 0.0, 0.0, 0, False, 0)
+            landmarks = results.multi_face_landmarks[0].landmark
         self._last_landmarks = landmarks  # cache for draw_debug()
 
         # Convert only required points
